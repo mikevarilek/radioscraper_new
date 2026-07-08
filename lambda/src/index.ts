@@ -114,8 +114,8 @@ export const handler: ScheduledHandler = async () => {
         async function(err: any) {
             const statusCode: number | undefined = err?.statusCode;
             console.error(`Spotify refreshAccessToken failed (${statusCode ?? 'unknown'}):`, err);
-            // Only alert on authentication failures — 5xx and network errors are transient
-            if (statusCode === 400 || statusCode === 401) {
+            // Only alert on client-side failures (4xx) — 5xx and network errors are transient
+            if (statusCode && statusCode < 500) {
                 await notifyTokenAlert(
                     'Spotify Refresh Token Expired',
                     `The Spotify refresh token for RadioscraperNew has expired or been revoked. The Lambda will stop adding songs until the token is renewed.\n\nStatus: ${statusCode}\nError: ${JSON.stringify(err?.body ?? err)}`
