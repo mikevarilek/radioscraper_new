@@ -41,6 +41,7 @@ export class RadioscraperNewStack extends cdk.Stack {
       environment: {
         AWS_NODEJS_CONNECTION_REUSE_ENABLED: '1',
         SNS_TOPIC_ARN: tokenAlertTopic.topicArn,
+        SIRIUS_403_COUNT: '0',
       },
     });
 
@@ -68,6 +69,15 @@ export class RadioscraperNewStack extends cdk.Stack {
     );
 
     tokenAlertTopic.grantPublish(scrapeFunction);
+
+    scrapeFunction.role?.attachInlinePolicy(
+      new iam.Policy(this, 'SelfConfigPolicy', {
+        statements: [new iam.PolicyStatement({
+          actions: ['lambda:GetFunctionConfiguration', 'lambda:UpdateFunctionConfiguration'],
+          resources: [scrapeFunction.functionArn],
+        })],
+      }),
+    );
 
     // suppress unused variable warning — table is created for its side effect
     void table;

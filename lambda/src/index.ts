@@ -6,6 +6,23 @@ import { Song } from './model/song'
 import { Secrets } from './secrets'
 var SpotifyWebApi = require('spotify-web-api-node')
 
+async function updateSirius403Count(count: number): Promise<void> {
+    const functionName = process.env.AWS_LAMBDA_FUNCTION_NAME;
+    if (!functionName) return;
+    try {
+        const lambdaClient = new AWS.Lambda();
+        const config = await lambdaClient.getFunctionConfiguration({ FunctionName: functionName }).promise();
+        const env = config.Environment?.Variables ?? {};
+        await lambdaClient.updateFunctionConfiguration({
+            FunctionName: functionName,
+            Environment: { Variables: { ...env, SIRIUS_403_COUNT: String(count) } },
+        }).promise();
+        console.info(`SIRIUS_403_COUNT updated to ${count}`);
+    } catch (err) {
+        console.error('Failed to update SIRIUS_403_COUNT:', err);
+    }
+}
+
 async function notifyTokenAlert(subject: string, message: string): Promise<void> {
     const topicArn = process.env.SNS_TOPIC_ARN;
     if (!topicArn) return;
@@ -94,13 +111,17 @@ export const handler: ScheduledHandler = async () => {
                 }
             }
         },
-        async function(err: string | undefined) {
-            console.error("Spotify refreshAccessToken failed:", err);
-            await notifyTokenAlert(
-                'Spotify Refresh Token Expired',
-                `The Spotify refresh token for RadioscraperNew has expired or been revoked. The Lambda will stop adding songs until the token is renewed.\n\nError: ${err}`
-            );
-            throw new Error(err);
+        async function(err: any) {
+            const statusCode: number | undefined = err?.statusCode;
+            console.error(`Spotify refreshAccessToken failed (${statusCode ?? 'unknown'}):`, err);
+            // Only alert on authentication failures — 5xx and network errors are transient
+            if (statusCode === 400 || statusCode === 401) {
+                await notifyTokenAlert(
+                    'Spotify Refresh Token Expired',
+                    `The Spotify refresh token for RadioscraperNew has expired or been revoked. The Lambda will stop adding songs until the token is renewed.\n\nStatus: ${statusCode}\nError: ${JSON.stringify(err?.body ?? err)}`
+                );
+            }
+            throw new Error(String(err));
         }
     )
 
@@ -108,6 +129,20 @@ export const handler: ScheduledHandler = async () => {
 
     let resp = await axios.get("https://www.siriusxm.com/servlet/Satellite?d=&pagename=SXM%2FServices%2FMountainWrapper&desktop=yes&channels=altnation");
     console.info("siriusXM status code " + resp.status);
+    if (resp.status !== 200) {
+        console.warn(`SiriusXM returned ${resp.status} — skipping this run`);
+        if (resp.status === 403) {
+            const currentCount = parseInt(process.env.SIRIUS_403_COUNT ?? '0', 10);
+            await updateSirius403Count(currentCount + 1);
+        }
+        return;
+    }
+
+    const sirius403Count = parseInt(process.env.SIRIUS_403_COUNT ?? '0', 10);
+    if (sirius403Count > 0) {
+        await updateSirius403Count(0);
+    }
+
     let response = JSON.parse(resp.data.toString());
     if (response?.channels?.altnation?.content?.type && 
         response.channels.altnation.content.type === "Song") {
