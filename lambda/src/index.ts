@@ -104,10 +104,30 @@ export const handler: ScheduledHandler = async () => {
                 if (monthsOld > 5) {
                     const remaining = (6 - monthsOld).toFixed(1);
                     console.warn(`Spotify refresh token is ${monthsOld.toFixed(1)} months old — expiry in ~${remaining} months`);
-                    await notifyTokenAlert(
-                        'Spotify Refresh Token Expiring Soon',
-                        `The Spotify refresh token for RadioscraperNew was last rotated ${monthsOld.toFixed(1)} months ago.\n\nIt may expire in approximately ${remaining} month(s). Please re-authorize the app to issue a fresh token.`
-                    );
+                    const warningRecord = new Song();
+                    warningRecord.artist = 'token_alert';
+                    warningRecord.title = 'expiring_soon';
+                    let lastWarningAt: string | undefined;
+                    try {
+                        const savedWarning = await mapper.get(warningRecord);
+                        lastWarningAt = savedWarning.updatedAt;
+                    } catch (err: any) {
+                        if (err?.name !== 'ItemNotFoundException') throw err;
+                    }
+
+                    const oneDayMs = 24 * 60 * 60 * 1000;
+                    const warningIsRecent = lastWarningAt &&
+                        Date.now() - new Date(lastWarningAt).getTime() < oneDayMs;
+                    if (!warningIsRecent) {
+                        await notifyTokenAlert(
+                            'Spotify Refresh Token Expiring Soon',
+                            `The Spotify refresh token for RadioscraperNew was last rotated ${monthsOld.toFixed(1)} months ago.\n\nIt may expire in approximately ${remaining} month(s). Please re-authorize the app to issue a fresh token.`
+                        );
+                        warningRecord.updatedAt = new Date().toISOString();
+                        await mapper.put(warningRecord);
+                    } else {
+                        console.info('Skipping Spotify token expiry warning; one was sent within the last 24 hours');
+                    }
                 }
             }
         },
