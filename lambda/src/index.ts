@@ -23,15 +23,51 @@ async function updateSirius403Count(count: number): Promise<void> {
     }
 }
 
-async function notifyTokenAlert(subject: string, message: string): Promise<void> {
+async function notifyTokenAlert(kind: 'expiring_soon' | 'expired', subject: string, message: string): Promise<void> {
     const topicArn = process.env.SNS_TOPIC_ARN;
     if (!topicArn) return;
+
+    const now = Date.now();
+    const alert = Object.assign(new Song(), {
+        artist: 'token_alert',
+        title: kind,
+        updatedAt: new Date(now).toISOString(),
+    });
+    try {
+        // Claim the daily slot atomically so overlapping invocations cannot both send.
+        await mapper.put(alert, {
+            condition: {
+                type: 'Or',
+                conditions: [
+                    { type: 'Function', name: 'attribute_not_exists', subject: 'updatedAt' },
+                    { type: 'LessThanOrEqualTo', subject: 'updatedAt',
+                        object: new Date(now - 24 * 60 * 60 * 1000).toISOString() },
+                ],
+            },
+        });
+    } catch (err: any) {
+        if (err?.name === 'ConditionalCheckFailedException') {
+            console.info(`Skipping Spotify ${kind} alert; one was claimed within the last 24 hours`);
+        } else {
+            console.error('Failed to claim token alert slot:', err);
+        }
+        return;
+    }
+
     try {
         const sns = new AWS.SNS();
         await sns.publish({ TopicArn: topicArn, Subject: subject, Message: message }).promise();
         console.info(`SNS alert sent: ${subject}`);
     } catch (err) {
         console.error('Failed to send SNS alert:', err);
+        try {
+            // Release only our claim, allowing a subsequent run to retry delivery.
+            await mapper.delete(alert, {
+                condition: { type: 'Equals', subject: 'updatedAt', object: alert.updatedAt },
+            });
+        } catch (releaseError) {
+            console.error('Failed to release token alert slot:', releaseError);
+        }
     }
 }
 
@@ -104,30 +140,11 @@ export const handler: ScheduledHandler = async () => {
                 if (monthsOld > 5) {
                     const remaining = (6 - monthsOld).toFixed(1);
                     console.warn(`Spotify refresh token is ${monthsOld.toFixed(1)} months old — expiry in ~${remaining} months`);
-                    const warningRecord = new Song();
-                    warningRecord.artist = 'token_alert';
-                    warningRecord.title = 'expiring_soon';
-                    let lastWarningAt: string | undefined;
-                    try {
-                        const savedWarning = await mapper.get(warningRecord);
-                        lastWarningAt = savedWarning.updatedAt;
-                    } catch (err: any) {
-                        if (err?.name !== 'ItemNotFoundException') throw err;
-                    }
-
-                    const oneDayMs = 24 * 60 * 60 * 1000;
-                    const warningIsRecent = lastWarningAt &&
-                        Date.now() - new Date(lastWarningAt).getTime() < oneDayMs;
-                    if (!warningIsRecent) {
-                        await notifyTokenAlert(
-                            'Spotify Refresh Token Expiring Soon',
-                            `The Spotify refresh token for RadioscraperNew was last rotated ${monthsOld.toFixed(1)} months ago.\n\nIt may expire in approximately ${remaining} month(s). Please re-authorize the app to issue a fresh token.`
-                        );
-                        warningRecord.updatedAt = new Date().toISOString();
-                        await mapper.put(warningRecord);
-                    } else {
-                        console.info('Skipping Spotify token expiry warning; one was sent within the last 24 hours');
-                    }
+                    await notifyTokenAlert(
+                        'expiring_soon',
+                        'Spotify Refresh Token Expiring Soon',
+                        `The Spotify refresh token for RadioscraperNew was last rotated ${monthsOld.toFixed(1)} months ago.\n\nIt may expire in approximately ${remaining} month(s). Please re-authorize the app to issue a fresh token.`
+                    );
                 }
             }
         },
@@ -137,6 +154,7 @@ export const handler: ScheduledHandler = async () => {
             // Only alert on client-side failures (4xx) — 5xx and network errors are transient
             if (statusCode && statusCode < 500) {
                 await notifyTokenAlert(
+                    'expired',
                     'Spotify Refresh Token Expired',
                     `The Spotify refresh token for RadioscraperNew has expired or been revoked. The Lambda will stop adding songs until the token is renewed.\n\nStatus: ${statusCode}\nError: ${JSON.stringify(err?.body ?? err)}`
                 );

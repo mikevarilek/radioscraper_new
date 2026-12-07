@@ -19,6 +19,7 @@ jest.mock('../src/ddb', () => ({
   mapper: {
     get: jest.fn(),
     put: jest.fn(),
+    delete: jest.fn(),
   },
 }));
 
@@ -44,7 +45,7 @@ import { mapper } from '../src/ddb';
 import { Song } from '../src/model/song';
 
 // ── typed access to mocks ─────────────────────────────────────────────────────
-const mockMapper = jest.mocked(mapper) as unknown as { get: jest.Mock; put: jest.Mock };
+const mockMapper = jest.mocked(mapper) as unknown as { get: jest.Mock; put: jest.Mock; delete: jest.Mock };
 
 // ── helpers ───────────────────────────────────────────────────────────────────
 
@@ -185,72 +186,113 @@ describe('handler – Spotify authentication', () => {
   });
 });
 
-describe('handler – token expiry warning throttle', () => {
-  const oldUpdatedAt = new Date(Date.now() - 5.5 * 30.44 * 24 * 60 * 60 * 1000).toISOString();
+describe('token alert throttling', () => {
+  const now = Date.parse('2026-12-07T12:00:00.000Z');
+  const dayMs = 24 * 60 * 60 * 1000;
+  let alerts: Map<string, string>;
+  let originalTopicArn: string | undefined;
 
-  function setupExpiringToken(lastWarningAt?: string) {
-    const refreshToken = Object.assign(new Song(), {
-      artist: 'refresh_token',
-      title: 'refresh_token',
-      album: 'my_spotify_refresh_token',
-      updatedAt: oldUpdatedAt,
-    });
-    mockMapper.get
-      .mockResolvedValueOnce(refreshToken)
-      .mockResolvedValueOnce(Object.assign(new Song(), {
-        artist: 'token_alert', title: 'expiring_soon', updatedAt: lastWarningAt,
-      }))
-      .mockResolvedValueOnce(Object.assign(new Song(), {
-        artist: 'Test Artist', title: 'Test Song', album: 'Test Album',
-      }));
-    mockSpotify.refreshAccessToken.mockResolvedValue({ body: { access_token: 'refreshed_token' } });
-    mockAxiosGet.mockResolvedValue({
-      status: 200,
-      data: siriusXMSongResponse('Test Artist', 'Test Song', 'Test Album'),
-    });
+  beforeEach(() => {
+    jest.spyOn(Date, 'now').mockReturnValue(now);
+    originalTopicArn = process.env.SNS_TOPIC_ARN;
     process.env.SNS_TOPIC_ARN = 'arn:aws:sns:us-east-1:123456789012:test';
-  }
+    alerts = new Map();
+    mockMapper.get.mockImplementation(async () => Object.assign(new Song(), {
+      artist: 'refresh_token', title: 'refresh_token', album: 'test-token',
+      updatedAt: new Date(now - 5.5 * 30.44 * dayMs).toISOString(),
+    }));
+    // Model DynamoDB's atomic conditional writes, including rejected claims.
+    mockMapper.put.mockImplementation(async (item: Song, options: any) => {
+      expect(item.artist).toBe('token_alert');
+      const condition = options.condition;
+      expect(condition).toEqual({
+        type: 'Or', conditions: [
+          { type: 'Function', name: 'attribute_not_exists', subject: 'updatedAt' },
+          { type: 'LessThanOrEqualTo', subject: 'updatedAt',
+            object: new Date(Date.now() - dayMs).toISOString() },
+        ],
+      });
+      const previous = alerts.get(item.title);
+      if (previous && previous > condition.conditions[1].object) {
+        throw { name: 'ConditionalCheckFailedException' };
+      }
+      alerts.set(item.title, item.updatedAt!);
+      return item;
+    });
+    mockMapper.delete.mockImplementation(async (item: Song, options: any) => {
+      expect(options.condition).toEqual({
+        type: 'Equals', subject: 'updatedAt', object: item.updatedAt,
+      });
+      if (alerts.get(item.title) === item.updatedAt) alerts.delete(item.title);
+    });
+    mockAxiosGet.mockResolvedValue({ status: 200, data: siriusXMNonSongResponse });
+  });
 
   afterEach(() => {
-    delete process.env.SNS_TOPIC_ARN;
+    jest.restoreAllMocks();
+    if (originalTopicArn === undefined) delete process.env.SNS_TOPIC_ARN;
+    else process.env.SNS_TOPIC_ARN = originalTopicArn;
   });
 
-  it('sends and records the warning when no previous warning exists', async () => {
-    setupExpiringToken();
-
+  it('sends the first warning and persists its daily slot', async () => {
     await invoke();
-
     expect(mockSnsPublish).toHaveBeenCalledTimes(1);
-    expect(mockSnsPublish.mock.calls[0][0]).toMatchObject({
+    expect(mockSnsPublish).toHaveBeenCalledWith(expect.objectContaining({
       Subject: 'Spotify Refresh Token Expiring Soon',
-    });
-    expect(mockMapper.put).toHaveBeenCalledWith(expect.objectContaining({
-      artist: 'token_alert',
-      title: 'expiring_soon',
-      updatedAt: expect.any(String),
     }));
+    expect(alerts.get('expiring_soon')).toBe(new Date(now).toISOString());
   });
 
-  it('suppresses the warning when one was sent within the last 24 hours', async () => {
-    setupExpiringToken(new Date(Date.now() - 23 * 60 * 60 * 1000).toISOString());
-
+  it('suppresses repeated runs until exactly 24 hours have passed', async () => {
     await invoke();
-
-    expect(mockSnsPublish).not.toHaveBeenCalled();
-    expect(mockMapper.put).not.toHaveBeenCalled();
-  });
-
-  it('sends the warning again after 24 hours', async () => {
-    setupExpiringToken(new Date(Date.now() - 25 * 60 * 60 * 1000).toISOString());
-
+    jest.spyOn(Date, 'now').mockReturnValue(now + dayMs - 1);
     await invoke();
-
     expect(mockSnsPublish).toHaveBeenCalledTimes(1);
-    expect(mockMapper.put).toHaveBeenCalledWith(expect.objectContaining({
-      artist: 'token_alert',
-      title: 'expiring_soon',
-      updatedAt: expect.any(String),
+    jest.spyOn(Date, 'now').mockReturnValue(now + dayMs);
+    await invoke();
+    expect(mockSnsPublish).toHaveBeenCalledTimes(2);
+  });
+
+  it('sends only one warning for overlapping invocations', async () => {
+    await Promise.all([invoke(), invoke()]);
+    expect(mockSnsPublish).toHaveBeenCalledTimes(1);
+  });
+
+  it('retries on the next run after SNS delivery fails', async () => {
+    mockSnsPublish.mockRejectedValueOnce(new Error('SNS unavailable'));
+    await invoke();
+    expect(alerts.has('expiring_soon')).toBe(false);
+    await invoke();
+    expect(mockSnsPublish).toHaveBeenCalledTimes(2);
+    expect(alerts.has('expiring_soon')).toBe(true);
+  });
+
+  it('continues processing songs if the alert claim fails', async () => {
+    mockMapper.put.mockRejectedValueOnce(new Error('DynamoDB unavailable'));
+    await expect(invoke()).resolves.toBeUndefined();
+    expect(mockAxiosGet).toHaveBeenCalledTimes(1);
+    expect(mockSnsPublish).not.toHaveBeenCalled();
+  });
+
+  it('does not claim a slot when SNS is not configured', async () => {
+    delete process.env.SNS_TOPIC_ARN;
+    await invoke();
+    expect(mockMapper.put).not.toHaveBeenCalled();
+    expect(mockSnsPublish).not.toHaveBeenCalled();
+  });
+
+  it('limits expired-token emails too, while allowing escalation from a warning', async () => {
+    await invoke();
+    mockSpotify.refreshAccessToken.mockRejectedValue({ statusCode: 400 });
+    await expect(invoke()).rejects.toThrow();
+    await expect(invoke()).rejects.toThrow();
+    expect(mockSnsPublish).toHaveBeenCalledTimes(2);
+    expect(mockSnsPublish).toHaveBeenLastCalledWith(expect.objectContaining({
+      Subject: 'Spotify Refresh Token Expired',
     }));
+    jest.spyOn(Date, 'now').mockReturnValue(now + dayMs);
+    await expect(invoke()).rejects.toThrow();
+    expect(mockSnsPublish).toHaveBeenCalledTimes(3);
   });
 });
 
